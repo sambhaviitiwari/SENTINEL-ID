@@ -35,6 +35,25 @@ UPLOAD_DIR = "data/uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
+
+def _sanitize_public_details(value):
+    """Remove internal filesystem paths from public API data."""
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_public_details(item)
+            for key, item in value.items()
+            if key != "model_path"
+        }
+
+    if isinstance(value, list):
+        return [
+            _sanitize_public_details(item)
+            for item in value
+        ]
+
+    return value
+
+
 def serialize_case(case):
     """Convert a database case into a JSON-serializable dictionary."""
     try:
@@ -46,12 +65,14 @@ def serialize_case(case):
     except (json.JSONDecodeError, TypeError):
         analysis_details = None
 
+    # Sanitize historical and newly stored analysis results.
+    analysis_details = _sanitize_public_details(analysis_details)
+
     return {
         "id": case.id,
         "case_id": case.case_id,
         "filename": case.filename,
         "file_type": case.file_type,
-        "file_path": case.file_path,
         "risk_level": case.risk_level,
         "risk_score": case.risk_score,
         "findings": case.findings,
