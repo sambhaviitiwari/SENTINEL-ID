@@ -25,6 +25,7 @@ Analysis findings and risk indicators are presented through a command-center int
 ## Key Capabilities
 
 ### Digital Evidence Management
+
 - Evidence upload and file handling through the backend API.
 - Investigation case registration and retrieval.
 - Case-specific evidence and analysis records.
@@ -32,6 +33,7 @@ Analysis findings and risk indicators are presented through a command-center int
 - PDF investigation report generation.
 
 ### Document Intelligence
+
 - File type and image metadata inspection.
 - Image dimension and readability checks where applicable.
 - SHA-256 file fingerprint generation.
@@ -39,12 +41,14 @@ Analysis findings and risk indicators are presented through a command-center int
 - A modular framework for incorporating additional document-forensics checks.
 
 ### Multimodal Analysis Architecture
+
 - Separate analysis modules for document, face, identity, and synthetic-media workflows.
 - A unified pipeline for processing evidence and collecting findings.
 - Risk-level and risk-score fields for presenting analysis outcomes.
 - An inconclusive result category for cases where the available checks do not justify a stronger conclusion.
 
 ### Investigation Command Center
+
 - Dark, security-oriented dashboard design.
 - Centralized case overview and case registry.
 - Evidence upload interface.
@@ -52,9 +56,10 @@ Analysis findings and risk indicators are presented through a command-center int
 - Case-level access to recorded analysis results.
 
 ### Backend and Data Management
+
 - FastAPI-based REST API.
 - SQLAlchemy ORM and SQLite database integration.
-- Persistent case records within the configured database environment.
+- Case records within the configured database environment.
 - CORS configuration for local development and a separately hosted frontend.
 - Interactive API documentation through Swagger UI.
 
@@ -105,7 +110,8 @@ The modular structure separates the user interface, API, analysis logic, and per
 | Backend | Python, FastAPI, Uvicorn |
 | Data validation | Pydantic |
 | Database | SQLite, SQLAlchemy |
-| Image processing | Pillow, OpenCV-compatible processing environment |
+| Image processing | Pillow, OpenCV |
+| Machine learning | PyTorch, Transformers |
 | File and document handling | Python file processing, pypdf |
 | Report generation | ReportLab |
 | Version control | Git, GitHub |
@@ -154,7 +160,7 @@ SENTINEL-ID/
 
 Install the following before running the application:
 
-- Python 3.11 or later, with compatible dependencies.
+- Python 3.13.x with compatible dependencies.
 - Node.js and npm.
 - Git.
 
@@ -182,6 +188,8 @@ Install the backend dependencies:
 python -m pip install --upgrade pip
 pip install -r requirements.txt
 ```
+
+The synthetic-media classifier also requires compatible PyTorch and Transformers installations. These are separate from the base dependencies listed in `requirements.txt`.
 
 Start the API server from the repository root:
 
@@ -230,13 +238,33 @@ Keep both the backend and frontend terminals running while using the local appli
 
 ### 4. Build the frontend
 
-To create a production build:
+To create a production build, run this command from the `frontend` directory:
 
 ```cmd
 npm run build
 ```
 
 Vite generates the optimized frontend assets in `frontend/dist/`.
+
+---
+
+## AI Model Requirements and Limitations
+
+The synthetic-media classifier uses a locally stored model and requires compatible PyTorch and Transformers installations.
+
+The model weights are not included in this repository. To enable local classifier inference:
+
+1. Obtain the required model files from the configured model source.
+2. Place the model files in the expected directory:
+
+   `data/models/virtus/`
+
+3. Install compatible PyTorch and Transformers dependencies.
+4. Verify that the classifier loads successfully before running inference.
+
+Installing `requirements.txt` alone does not install the classifier's ML dependencies or provide the model weights.
+
+The model is experimental. Predictions and confidence scores are outputs of the configured classifier and should not be treated as independently validated forensic conclusions.
 
 ---
 
@@ -248,10 +276,10 @@ The backend exposes REST endpoints for system checks, evidence analysis, and inv
 |---|---|---|
 | GET | `/` | Application information |
 | GET | `/health` | Backend health check |
-| GET | `/status` | System status, where exposed by the API router |
 | POST | `/api/v1/analyze` | Submit evidence for analysis |
 | GET | `/api/v1/cases` | Retrieve registered cases |
 | GET | `/api/v1/cases/{case_id}` | Retrieve a case by its identifier |
+| GET | `/api/v1/cases/{case_id}/report` | Generate a PDF investigation report |
 
 The analysis endpoint accepts evidence through the configured request schema and multipart file-upload workflow. Response details depend on the analysis performed and the evidence supplied.
 
@@ -285,7 +313,17 @@ For a hosted deployment, configure `FRONTEND_ORIGIN` to the exact origin of the 
 
 The repository includes a Render Blueprint configuration in `render.yaml` for deploying the FastAPI service. The frontend can be deployed separately to a static hosting platform that supports Vite applications.
 
-For a hosted deployment, configure the backend URL, CORS origin, database persistence, and upload-storage strategy for the target environment before relying on it for ongoing investigations.
+The included Render configuration provisions the API service, not the local AI model or a persistent evidence-storage solution.
+
+Before relying on a hosted deployment, configure and verify:
+
+- Backend and frontend connectivity.
+- Correct CORS origins.
+- Database persistence.
+- Evidence and upload storage.
+- Required ML dependencies and model availability.
+
+A successful API deployment does not guarantee that synthetic-media inference is available in the hosted environment. The local classifier requires its model files and compatible dependencies, which are not bundled into the Render configuration.
 
 ---
 

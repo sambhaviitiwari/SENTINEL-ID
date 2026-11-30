@@ -1,4 +1,3 @@
-
 import os
 import uuid
 from datetime import datetime, timezone
@@ -72,12 +71,21 @@ def run_analysis(
     deepfake_performed = synthetic_result.details.get(
         "deepfake_detection_performed", False
     )
-    prediction = synthetic_result.details.get(
-        "synthetic_media_prediction"
-    )
-    confidence = synthetic_result.details.get(
-        "prediction_confidence_percent"
-    )
+
+    # Support current analyzer fields and legacy field names.
+    prediction = synthetic_result.details.get("prediction")
+
+    if prediction is None:
+        prediction = synthetic_result.details.get(
+            "synthetic_media_prediction"
+        )
+
+    confidence = synthetic_result.details.get("model_confidence")
+
+    if confidence is None:
+        confidence = synthetic_result.details.get(
+            "prediction_confidence_percent"
+        )
 
     if deepfake_performed and prediction is not None:
         if isinstance(confidence, (int, float)):

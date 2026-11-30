@@ -369,6 +369,9 @@ def download_case_report(
     if not isinstance(details, dict):
         details = {}
 
+    # Security: remove internal model paths from generated PDF data.
+    details = _sanitize_public_details(details)
+
     evidence_exists = (
         bool(case.file_path)
         and os.path.isfile(case.file_path)

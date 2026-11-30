@@ -1,261 +1,418 @@
 
 import hashlib
-import os
 from functools import lru_cache
 from pathlib import Path
 
 import cv2
-import torch
 from PIL import Image
-
-from transformers import AutoFeatureExtractor, AutoModelForImageClassification
 
 from backend.schemas.results import ModuleResult
 
 
 MODEL_ID = "agasta/virtus"
+
 IMAGE_EXTENSIONS = {
-    ".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".bmp",
+    ".webp",
+    ".tif",
+    ".tiff",
 }
+
 SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | {".pdf"}
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+
+MODEL_PATH = PROJECT_ROOT / "data" / "models" / "virtus"
+
 FACE_CASCADE_PATH = (
-    PROJECT_ROOT / "data" / "models" / "haarcascade_frontalface_default.xml"
+    PROJECT_ROOT
+    / "data"
+    / "models"
+    / "haarcascade_frontalface_default.xml"
 )
 
 
 @lru_cache(maxsize=1)
 def load_classifier():
-    """Load and cache the experimental classifier once per process."""
+    """Load the locally stored ViT classifier."""
+
+    import torch
+
+    from transformers import (
+        ViTImageProcessorPil,
+        AutoModelForImageClassification,
+    )
+
+    if not MODEL_PATH.is_dir():
+        raise FileNotFoundError(
+            "Local classifier model directory not found."
+        )
+
     torch.set_num_threads(2)
 
-    processor = AutoFeatureExtractor.from_pretrained(
-        MODEL_ID,
+    processor = ViTImageProcessorPil.from_pretrained(
+        str(MODEL_PATH),
         local_files_only=True,
     )
+
     model = AutoModelForImageClassification.from_pretrained(
-        MODEL_ID,
+        str(MODEL_PATH),
         local_files_only=True,
     )
+
     model.eval()
     model.to("cpu")
 
-    return processor, model
+    return processor, model, torch
 
 
-def analyze_synthetic_media(file_path: str) -> ModuleResult:
-    details = {
-        "analysis_stage": "synthetic_media_baseline_inspection",
-        "synthetic_media_detected": None,
-        "synthetic_media_prediction": None,
-        "prediction_confidence_percent": None,
-        "class_probabilities": None,
-        "detection_model_available": False,
-        "deepfake_detection_performed": False,
-        "face_detection_performed": False,
-        "face_count": 0,
-        "model_name": MODEL_ID,
-        "model_mode": "experimental_research",
+def calculate_sha256(file_path):
+    """Calculate SHA-256 hash of an evidence file."""
+
+    sha256 = hashlib.sha256()
+
+    with open(file_path, "rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            sha256.update(chunk)
+
+    return sha256.hexdigest()
+
+
+def detect_faces(image, return_status=False):
+    """
+    Detect possible faces using OpenCV Haar Cascade.
+
+    When return_status=True, also returns whether the
+    face detector successfully loaded.
+    """
+
+    if not FACE_CASCADE_PATH.is_file():
+        return ([], False) if return_status else []
+
+    detector = cv2.CascadeClassifier(str(FACE_CASCADE_PATH))
+
+    if detector.empty():
+        return ([], False) if return_status else []
+
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+
+    faces = detector.detectMultiScale(
+        gray,
+        scaleFactor=1.1,
+        minNeighbors=5,
+        minSize=(30, 30),
+    )
+
+    detected_faces = [
+        {
+            "x": int(x),
+            "y": int(y),
+            "width": int(w),
+            "height": int(h),
+            "area": int(w * h),
+        }
+        for x, y, w, h in faces
+    ]
+
+    if return_status:
+        return detected_faces, True
+
+    return detected_faces
+
+
+def classify_face(face_image):
+    """Run local ViT classification on one face crop."""
+
+    processor, model, torch = load_classifier()
+
+    pil_image = Image.fromarray(
+        cv2.cvtColor(face_image, cv2.COLOR_BGR2RGB)
+    )
+
+    inputs = processor(
+        images=pil_image,
+        return_tensors="pt",
+    )
+
+    with torch.inference_mode():
+        outputs = model(**inputs)
+
+        probabilities = torch.softmax(
+            outputs.logits,
+            dim=-1,
+        )[0]
+
+    probability_values = probabilities.tolist()
+
+    predicted_index = int(
+        torch.argmax(probabilities).item()
+    )
+
+    labels = model.config.id2label
+
+    predicted_label = labels.get(
+        predicted_index,
+        str(predicted_index),
+    )
+
+    return {
+        "prediction": predicted_label,
+        "confidence": round(
+            probability_values[predicted_index] * 100,
+            2,
+        ),
+        "probabilities": {
+            labels.get(index, str(index)): round(
+                probability * 100,
+                2,
+            )
+            for index, probability in enumerate(
+                probability_values
+            )
+        },
     }
 
-    if not os.path.isfile(file_path):
+
+def analyze_synthetic_media(file_path):
+    """Analyze image evidence using the local experimental ViT model."""
+
+    file_path = Path(file_path)
+    extension = file_path.suffix.lower()
+
+    # 1. Confirm that the evidence file exists.
+    if not file_path.is_file():
         return ModuleResult(
             status="failed",
-            risk_score=0.0,
             findings=["Evidence file does not exist."],
-            details=details,
+            details={
+                "classifier_loaded": False,
+                "classifier_status": "file_not_found",
+                "face_detector_available": False,
+                "detection_model_available": False,
+                "deepfake_detection_performed": False,
+                "overall_risk": "INCONCLUSIVE",
+            },
         )
 
+    # 2. Calculate the evidence fingerprint.
     try:
-        digest = hashlib.sha256()
-        size_bytes = 0
+        sha256 = calculate_sha256(file_path)
+        file_size = file_path.stat().st_size
 
-        with open(file_path, "rb") as evidence:
-            while True:
-                chunk = evidence.read(1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                size_bytes += len(chunk)
-
-        extension = Path(file_path).suffix.lower()
-        supported = extension in SUPPORTED_EXTENSIONS
-
-        details.update({
-            "file_extension": extension,
-            "size_bytes": size_bytes,
-            "sha256": digest.hexdigest(),
-            "supported_format": supported,
-            "evidence_readable": True,
-        })
-
-        findings = [
-            "Evidence was readable and its SHA-256 fingerprint was calculated.",
-            "A file fingerprint does not establish whether media is authentic.",
-        ]
-
-        if extension not in IMAGE_EXTENSIONS:
-            details["deepfake_skip_reason"] = (
-                "Face-specific classification is only configured for raster images."
-            )
-            findings.append(
-                "Face-specific synthetic-media classification was not run "
-                "because this file is not a supported raster image."
-            )
-        else:
-            image = cv2.imread(file_path)
-
-            if image is None:
-                details["deepfake_skip_reason"] = (
-                    "OpenCV could not decode the image."
-                )
-                findings.append(
-                    "The image could not be decoded for face analysis."
-                )
-            else:
-                height, width = image.shape[:2]
-                details["image_dimensions"] = {
-                    "width": width,
-                    "height": height,
-                }
-
-                cascade = cv2.CascadeClassifier(str(FACE_CASCADE_PATH))
-
-                if cascade.empty():
-                    raise RuntimeError(
-                        f"Face detection model could not be loaded: "
-                        f"{FACE_CASCADE_PATH}"
-                    )
-
-                gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-                faces = cascade.detectMultiScale(
-                    gray,
-                    scaleFactor=1.1,
-                    minNeighbors=5,
-                    minSize=(30, 30),
-                )
-
-                details.update({
-                    "face_detection_performed": True,
-                    "face_count": int(len(faces)),
-                    "face_detector": "OpenCV Haar Cascade",
-                })
-
-                if len(faces) == 0:
-                    details["deepfake_skip_reason"] = (
-                        "No face was detected; face-specific classification skipped."
-                    )
-                    findings.append(
-                        "No face was detected. Face-specific synthetic-media "
-                        "classification was not performed."
-                    )
-                else:
-                    # Classify the largest detected face only.
-                    x, y, w, h = max(
-                        faces,
-                        key=lambda box: int(box[2]) * int(box[3]),
-                    )
-
-                    face_bgr = image[y:y + h, x:x + w]
-                    face_rgb = cv2.cvtColor(
-                        face_bgr,
-                        cv2.COLOR_BGR2RGB,
-                    )
-                    face_image = Image.fromarray(face_rgb)
-
-                    try:
-                        processor, model = load_classifier()
-                        details["detection_model_available"] = True
-
-                        inputs = processor(
-                            images=face_image,
-                            return_tensors="pt",
-                        )
-
-                        with torch.inference_mode():
-                            outputs = model(**inputs)
-                            probabilities = torch.softmax(
-                                outputs.logits,
-                                dim=-1,
-                            )[0]
-
-                        predicted_index = int(
-                            probabilities.argmax().item()
-                        )
-                        predicted_label = model.config.id2label[
-                            predicted_index
-                        ]
-                        confidence = float(
-                            probabilities[predicted_index].item()
-                        ) * 100
-
-                        class_probabilities = {
-                            model.config.id2label[i]: round(
-                                float(probabilities[i].item()) * 100,
-                                2,
-                            )
-                            for i in range(len(probabilities))
-                        }
-
-                        details.update({
-                            "deepfake_detection_performed": True,
-                            "synthetic_media_prediction": predicted_label,
-                            "prediction_confidence_percent": round(
-                                confidence, 2
-                            ),
-                            "class_probabilities": class_probabilities,
-                            "classified_face_count": 1,
-                            "classifier_scope": "largest_detected_face",
-                        })
-
-                        findings.append(
-                            f"Experimental face classifier prediction: "
-                            f"{predicted_label} "
-                            f"({confidence:.2f}% model confidence)."
-                        )
-                        findings.append(
-                            "The model prediction is not proof of authenticity "
-                            "or manipulation and has not been independently validated."
-                        )
-
-                    except Exception as exc:
-                        details["classifier_error"] = (
-                            f"{type(exc).__name__}: {exc}"
-                        )
-                        details["deepfake_skip_reason"] = (
-                            "Experimental classifier inference failed."
-                        )
-                        findings.append(
-                            "Experimental face classification could not "
-                            "be completed; see diagnostic details."
-                        )
-
-        if not supported:
-            findings.append(
-                "This file extension is outside the configured inspection scope."
-            )
-
-        findings.append(
-            "Overall synthetic-media authenticity remains inconclusive."
+    except OSError:
+        return ModuleResult(
+            status="failed",
+            findings=[
+                "Evidence file could not be read or fingerprinted."
+            ],
+            details={
+                "classifier_loaded": False,
+                "classifier_status": "evidence_read_failed",
+                "face_detector_available": False,
+                "detection_model_available": False,
+                "deepfake_detection_performed": False,
+                "overall_risk": "INCONCLUSIVE",
+            },
         )
+
+    # 3. Preserve evidence metadata for unsupported formats.
+    if extension not in IMAGE_EXTENSIONS:
+        return ModuleResult(
+            status="completed",
+            findings=[
+                "Evidence fingerprint calculated successfully.",
+                "Synthetic media classification is currently "
+                "supported for image evidence only.",
+                "No authenticity conclusion was established.",
+            ],
+            details={
+                "model_name": MODEL_ID,
+                "model_source": "local",
+                "file_extension": extension,
+                "file_size_bytes": file_size,
+                "sha256": sha256,
+                "supported_format": extension in SUPPORTED_EXTENSIONS,
+                "classifier_loaded": False,
+                "face_detector_available": False,
+                "detection_model_available": False,
+                "classifier_status": "unsupported_file_type",
+                "deepfake_detection_performed": False,
+                "overall_risk": "INCONCLUSIVE",
+            },
+        )
+
+    # 4. Decode image evidence.
+    image = cv2.imread(str(file_path))
+
+    if image is None:
+        return ModuleResult(
+            status="failed",
+            findings=[
+                "The evidence image could not be decoded."
+            ],
+            details={
+                "file_extension": extension,
+                "file_size_bytes": file_size,
+                "sha256": sha256,
+                "classifier_loaded": False,
+                "face_detector_available": False,
+                "detection_model_available": False,
+                "classifier_status": "image_decode_failed",
+                "deepfake_detection_performed": False,
+                "overall_risk": "INCONCLUSIVE",
+            },
+        )
+
+    height, width = image.shape[:2]
+
+    # 5. Detect possible face regions.
+    faces, face_detector_available = detect_faces(
+        image,
+        return_status=True,
+    )
+
+    findings = [
+        f"Evidence image dimensions: {width}x{height}.",
+        f"Detected {len(faces)} possible face region(s).",
+    ]
+
+    details = {
+        "model_name": MODEL_ID,
+        "model_source": "local",
+        "file_extension": extension,
+        "file_size_bytes": file_size,
+        "sha256": sha256,
+        "face_detector_available": face_detector_available,
+        "classifier_loaded": False,
+        "detection_model_available": False,
+        "classifier_status": "not_started",
+        "deepfake_detection_performed": False,
+        "classified_face_count": 0,
+        "detected_face_count": len(faces),
+        "classifier_scope": "largest_detected_face",
+        "image_width": width,
+        "image_height": height,
+        "overall_risk": "INCONCLUSIVE",
+        "limitations": [
+            "The model prediction is experimental.",
+            "Model confidence is not validated detection accuracy.",
+            "A prediction is not proof of authenticity or manipulation.",
+            "Only the largest detected face is classified.",
+            "Face detection does not establish a person's identity.",
+        ],
+    }
+
+    # 6. Face detector unavailable.
+    if not face_detector_available:
+        findings.append(
+            "The face detection model is unavailable. "
+            "Synthetic media classification was not performed."
+        )
+
+        details["classifier_status"] = "face_detector_unavailable"
 
         return ModuleResult(
             status="completed",
-            risk_score=0.0,
             findings=findings,
             details=details,
         )
 
-    except Exception as exc:
-        details["error"] = f"{type(exc).__name__}: {exc}"
+    # 7. No face detected.
+    if not faces:
+        findings.append(
+            "No face regions were detected. "
+            "Synthetic media classification was not performed."
+        )
+
+        details["classifier_status"] = "no_face_detected"
 
         return ModuleResult(
-            status="failed",
-            risk_score=0.0,
-            findings=[
-                "Synthetic-media inspection encountered an error.",
-                "No authenticity conclusion was established.",
-            ],
+            status="completed",
+            findings=findings,
+            details=details,
+        )
+
+    # 8. Select the largest detected face.
+    largest_face = max(
+        faces,
+        key=lambda face: face["area"],
+    )
+
+    x = largest_face["x"]
+    y = largest_face["y"]
+    w = largest_face["width"]
+    h = largest_face["height"]
+
+    face_crop = image[y:y + h, x:x + w]
+
+    # 9. Load the classifier and run experimental ViT inference.
+    classifier_loaded = False
+
+    try:
+        # Load the model explicitly so its availability is tracked
+        # separately from whether inference succeeds.
+        load_classifier()
+        classifier_loaded = True
+
+        details.update({
+            "classifier_loaded": True,
+            "detection_model_available": True,
+            "classifier_status": "running",
+        })
+
+        prediction = classify_face(face_crop)
+
+        details.update({
+            "classifier_loaded": True,
+            "detection_model_available": True,
+            "classifier_status": "completed",
+            "deepfake_detection_performed": True,
+            "classified_face_count": 1,
+            "prediction": prediction["prediction"],
+            "model_confidence": prediction["confidence"],
+            "probabilities": prediction["probabilities"],
+        })
+
+        findings.append(
+            "Experimental ViT classifier prediction: "
+            f"{prediction['prediction']} "
+            f"({prediction['confidence']}% model confidence)."
+        )
+
+        findings.append(
+            "This prediction is an experimental model output "
+            "and must not be treated as proof of manipulation."
+        )
+
+        return ModuleResult(
+            status="completed",
+            findings=findings,
+            details=details,
+        )
+
+    # 10. Model loading or classifier inference failed.
+    except Exception:
+        details.update({
+            "classifier_loaded": classifier_loaded,
+            "detection_model_available": classifier_loaded,
+            "classifier_status": "failed",
+            "deepfake_detection_performed": False,
+            "classifier_error": (
+                "The experimental classifier encountered "
+                "an inference error."
+            ),
+        })
+
+        findings.append(
+            "The experimental synthetic media classifier "
+            "could not complete inference."
+        )
+
+        return ModuleResult(
+            status="completed",
+            findings=findings,
             details=details,
         )
