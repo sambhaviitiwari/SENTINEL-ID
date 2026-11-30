@@ -11,6 +11,7 @@ from backend.db.database import (
 )
 from backend.db import models
 from backend.api.routes import router
+from backend.core.upload_security import UploadRequestSizeLimitMiddleware
 
 
 Base.metadata.create_all(bind=engine)
@@ -19,7 +20,10 @@ migrate_case_analysis_details()
 
 app = FastAPI(
     title="SENTINEL-ID",
-    description="AI-Powered Multimodal Digital Identity & Synthetic Media Security System",
+    description=(
+        "AI-Powered Multimodal Digital Identity "
+        "& Synthetic Media Security System"
+    ),
     version="0.1.0",
 )
 
@@ -34,6 +38,12 @@ frontend_origin = os.getenv("FRONTEND_ORIGIN", "").strip().rstrip("/")
 if frontend_origin:
     allowed_origins.append(frontend_origin)
 
+
+# CORS is the outer middleware so error responses from the
+# upload-size middleware also receive the appropriate CORS headers.
+app.add_middleware(
+    UploadRequestSizeLimitMiddleware,
+)
 
 app.add_middleware(
     CORSMiddleware,

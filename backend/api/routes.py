@@ -1,7 +1,7 @@
+
 import hashlib
 import json
 import os
-import shutil
 import uuid
 from datetime import datetime
 from html import escape
@@ -25,6 +25,11 @@ from reportlab.platypus import (
 )
 
 from backend.core.pipeline import run_analysis
+from backend.core.upload_security import (
+    MAX_UPLOAD_SIZE_BYTES,
+    UPLOAD_CHUNK_SIZE,
+    validate_upload_file,
+)
 from backend.db.database import get_db
 from backend.db.models import Case
 
@@ -33,7 +38,6 @@ router = APIRouter()
 
 UPLOAD_DIR = "data/uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
-
 
 
 def _sanitize_public_details(value):
@@ -65,7 +69,6 @@ def serialize_case(case):
     except (json.JSONDecodeError, TypeError):
         analysis_details = None
 
-    # Sanitize historical and newly stored analysis results.
     analysis_details = _sanitize_public_details(analysis_details)
 
     return {
@@ -159,36 +162,95 @@ async def analyze_evidence(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
-    if not file.filename:
-        raise HTTPException(
-            status_code=400,
-            detail="No file provided.",
-        )
-
-    allowed_extensions = {
-        ".jpg",
-        ".jpeg",
-        ".png",
-        ".pdf",
-        ".webp",
-    }
-
-    extension = os.path.splitext(file.filename)[1].lower()
-
-    if extension not in allowed_extensions:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported file type: {extension}",
-        )
-
-    original_filename = os.path.basename(file.filename)
-    case_id = f"SNT-{uuid.uuid4().hex[:8].upper()}"
-    safe_filename = f"{case_id}_{original_filename}"
-    file_path = os.path.join(UPLOAD_DIR, safe_filename)
+    file_path = None
 
     try:
+        if not file.filename:
+            raise HTTPException(
+                status_code=400,
+                detail="No file provided.",
+            )
+
+        # Normalize Windows and Unix-style client paths.
+        normalized_filename = file.filename.replace("\\", "/")
+        original_filename = os.path.basename(normalized_filename)
+
+        if not original_filename:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid filename.",
+            )
+
+        allowed_extensions = {
+            ".jpg",
+            ".jpeg",
+            ".png",
+            ".pdf",
+            ".webp",
+        }
+
+        extension = os.path.splitext(original_filename)[1].lower()
+
+        if extension not in allowed_extensions:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file type: {extension}",
+            )
+
+        # Early check using Starlette's parsed upload size.
+        if (
+            file.size is not None
+            and file.size > MAX_UPLOAD_SIZE_BYTES
+        ):
+            raise HTTPException(
+                status_code=413,
+                detail="File exceeds the 20 MB upload limit.",
+            )
+
+        case_id = f"SNT-{uuid.uuid4().hex[:8].upper()}"
+
+        # Never use the client-supplied filename as the storage path.
+        safe_filename = f"{case_id}{extension}"
+        file_path = os.path.join(UPLOAD_DIR, safe_filename)
+
+        total_bytes = 0
+
+        # Write the upload in bounded chunks.
         with open(file_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+            while True:
+                chunk = await file.read(UPLOAD_CHUNK_SIZE)
+
+                if not chunk:
+                    break
+
+                total_bytes += len(chunk)
+
+                if total_bytes > MAX_UPLOAD_SIZE_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="File exceeds the 20 MB upload limit.",
+                    )
+
+                buffer.write(chunk)
+
+        if total_bytes == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="The uploaded file is empty.",
+            )
+
+        # Verify actual file format and structural limits before
+        # sending the evidence into the analysis pipeline.
+        try:
+            validation_details = validate_upload_file(
+                file_path=file_path,
+                extension=extension,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=str(exc),
+            ) from exc
 
         result = run_analysis(
             file_path=file_path,
@@ -197,6 +259,9 @@ async def analyze_evidence(
         )
 
         analysis_details = result.model_dump(mode="json")
+
+        if isinstance(analysis_details, dict):
+            analysis_details["upload_validation"] = validation_details
 
         case = Case(
             case_id=result.case_id,
@@ -222,8 +287,13 @@ async def analyze_evidence(
     except Exception:
         db.rollback()
 
-        if os.path.exists(file_path):
-            os.remove(file_path)
+        # Remove incomplete or failed uploads without masking
+        # the original exception if filesystem cleanup fails.
+        if file_path and os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
 
         raise
 
@@ -494,7 +564,12 @@ def download_case_report(
     integrity_table = Table(
         [
             [
-                paragraph(cell, "HashText" if row_index == 3 and cell_index == 1 else "SmallText")
+                paragraph(
+                    cell,
+                    "HashText"
+                    if row_index == 3 and cell_index == 1
+                    else "SmallText",
+                )
                 for cell_index, cell in enumerate(row)
             ]
             for row_index, row in enumerate(integrity_rows)
@@ -545,7 +620,7 @@ def download_case_report(
             if finding.strip():
                 story.append(
                     Paragraph(
-                        "• " + escape(finding),
+                        "- " + escape(finding),
                         styles["SmallText"],
                     )
                 )
@@ -634,7 +709,7 @@ def download_case_report(
     for limitation in limitations:
         story.append(
             Paragraph(
-                "• " + escape(limitation),
+                "- " + escape(limitation),
                 styles["SmallText"],
             )
         )
