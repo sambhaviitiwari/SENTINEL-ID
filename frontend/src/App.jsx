@@ -1,6 +1,7 @@
 import "./App.css";
 import { useEffect, useState } from "react";
 import { Activity, RefreshCw } from "lucide-react";
+import { Analytics } from '@vercel/analytics/react';
 
 import Sidebar from "./components/Sidebar";
 import TopBar from "./components/TopBar";
@@ -200,6 +201,8 @@ function App() {
         </div>
 
       </main>
+
+      <Analytics />
 
     </div>
 
